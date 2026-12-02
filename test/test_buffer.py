@@ -153,7 +153,7 @@ class BufferTestCase(unittest.TestCase):
             tx_data = b"t" + format(i, "03X").encode() + b"8" + format(i, "016X").encode() + b"\r"
             self.dut.send(tx_data)
             rx_data_exp += b"z\r" + tx_data
-            # Avoid main-loop starvation (STUN).
+            # Throttle so that each frame's report precedes the next ACK.
             # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
             time.sleep(0.001)
 
@@ -195,7 +195,7 @@ class BufferTestCase(unittest.TestCase):
             tx_data = b"t" + format(i, "03X").encode() + b"8" + format(i, "016X").encode() + b"\r"
             self.dut.send(tx_data)
             rx_data_exp += b"\r" + b"z" + tx_data
-            # Avoid main-loop starvation (STUN).
+            # Throttle so that each frame's report precedes the next ACK.
             # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
             time.sleep(0.001)
 
@@ -430,9 +430,6 @@ class BufferTestCase(unittest.TestCase):
             tx_data = b"t" + format(i, "03X").encode() + b"8" + format(i, "016X").encode() + b"\r"
             self.dut.send(tx_data)
             rx_data_exp += tx_data
-            # Avoid main-loop starvation (STUN).
-            # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
-            time.sleep(0.001)
 
         rx_data = self.dut.receive()
         rx_data += self.dut.receive()    # just to make sure (need time to tx all)
@@ -532,7 +529,7 @@ class BufferTestCase(unittest.TestCase):
             tx_data = b"t" + format(i, "03X").encode() + b"1" + format(i, "02X").encode() + b"\r"
             self.dut.send(tx_data)
             rx_data_exp += b"z\r" + tx_data
-            # Avoid main-loop starvation (STUN).
+            # Throttle so that each frame's report precedes the next ACK.
             # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
             time.sleep(0.001)
 
@@ -574,7 +571,7 @@ class BufferTestCase(unittest.TestCase):
             tx_data = b"t" + format(i, "03X").encode() + b"1" + format(i, "02X").encode() + b"\r"
             self.dut.send(tx_data)
             rx_data_exp += b"\r" + b"z" + tx_data
-            # Avoid main-loop starvation (STUN).
+            # Throttle so that each frame's report precedes the next ACK.
             # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
             time.sleep(0.001)
 
