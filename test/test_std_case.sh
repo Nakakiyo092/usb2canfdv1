@@ -3,6 +3,12 @@
 # Set permission for USB port
 sudo chmod 666 /dev/ttyACM0
 
+# Print device information
+echo ""
+echo ""
+echo "Printing device information"
+python3 test/tool_device_info.py
+
 # Restore default setup
 echo ""
 echo ""

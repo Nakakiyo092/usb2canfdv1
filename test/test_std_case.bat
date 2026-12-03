@@ -1,5 +1,11 @@
 @echo off
 
+:: Print device information
+echo.
+echo.
+echo Printing device information
+python test\tool_device_info.py
+
 :: Restore default setup
 echo.
 echo.
