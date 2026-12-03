@@ -266,9 +266,6 @@ class ErrorTestCase(unittest.TestCase):
         # (Exact count depends on PC USB Rx scheduling.)
         for _ in range(0, 400):
             self.dut.send(b"v\r")
-            # Avoid main-loop starvation (STUN).
-            # See https://github.com/Nakakiyo092/usb2canfdv1/discussions/152
-            time.sleep(0.001)
 
         # Drain whatever made it out before checking the flag.
         self.dut.receive()
