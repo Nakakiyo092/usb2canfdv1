@@ -36,10 +36,17 @@
 // Parameter to calculate bus load
 #define CAN_BUS_LOAD_CYCLE_MS           100U
 
+// Size of an Rx FIFO element in the message RAM (fixed layout, see RM0444)
+#define CAN_RX_FIFO_ELEMENT_SIZE        (18U * 4U)
+
 // Maximum data bit rate prescaler for which Tx delay compensation is available.
 // Per Bosch M_CAN User's Manual v3.3.1 (p.8), when TDC = '1' the DBTP.DBRP field
 // range is limited to 0 or 1, i.e. an actual data prescaler of 1 or 2.
 #define CAN_TDC_MAX_DATA_PRESCALER      2U
+
+// The bit timing presets are written for 40 MHz and their prescaler is scaled
+// by this step: 1 at 40 MHz, 2 at 80 MHz.
+#define CAN_PRESCALER_STEP              (CAN_ROOT_CLOCK_MHZ / 40U)
 
 // Public variable
 uint8_t can_dlc_to_bytes[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64};
@@ -59,7 +66,13 @@ static struct CanBitrateCfg can_bit_cfg_data = {0};
 static uint32_t can_cycle_max_time_ns = 0;
 static uint32_t can_cycle_ave_time_ns = 0;
 static uint32_t can_bit_time_ns = 0;            // Time for one bit in ns
+static uint32_t can_data_bit_ratio_q16 = 0;     // Data bit time vs nominal bit time (Q16 fixed point)
 static uint32_t can_bus_load_ppm = 0;           // Current bus load in ppm
+
+// Timestamp validity per frame type, see can_is_timestamp_valid
+static FunctionalState can_ts_valid_classic = ENABLE;
+static FunctionalState can_ts_valid_fd = ENABLE;
+static FunctionalState can_ts_valid_fd_brs = ENABLE;
 
 #ifdef DEBUG
 // Tx delay compensation override state. Default is AUTO (matches the
@@ -71,9 +84,11 @@ static uint8_t can_tdc_manual_tdcf = 0;
 #endif
 
 // Private methods
-static void can_update_bit_time_ns(void);
-static uint16_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader);
-static uint16_t can_get_bit_number_in_tx_event(FDCAN_TxEventFifoTypeDef *pTxEvent);
+static void can_update_bit_time(void);
+static FunctionalState can_is_longest_frame_within_ts_limit(uint32_t fd_format, uint32_t brs);
+static uint32_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader);
+static uint32_t can_get_bit_number_in_tx_event(FDCAN_TxEventFifoTypeDef *pTxEvent);
+static HAL_StatusTypeDef can_get_rx_fifo1_header(FDCAN_RxHeaderTypeDef *pRxHeader);
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
 void can_init(void)
@@ -123,7 +138,8 @@ HAL_StatusTypeDef can_enable(void)
         __HAL_RCC_FDCAN_FORCE_RESET();
         __HAL_RCC_FDCAN_RELEASE_RESET();
         can_error_state = (struct CanErrorState){0};
-        can_error_state.last_err_code = FDCAN_PROTOCOL_ERROR_NONE;
+        can_error_state.onset_err_code = FDCAN_PROTOCOL_ERROR_NONE;
+        can_error_state.recent_err_code = FDCAN_PROTOCOL_ERROR_NONE;
 
         hfdcan1.Init.ClockDivider = FDCAN_CLOCK_DIV1;
         hfdcan1.Init.FrameFormat = FDCAN_FRAME_FD_BRS;
@@ -209,10 +225,8 @@ HAL_StatusTypeDef can_enable(void)
 
         buf_clear_can_buffer();
 
-        can_update_bit_time_ns();
+        can_update_bit_time();
         can_bus_load_ppm = 0;
-
-        led_turn_txd(LED_OFF);
 
         can_bus_state = BUS_OPENED;
 
@@ -233,8 +247,6 @@ HAL_StatusTypeDef can_disable(void)
         // Reset error counter etc.
         __HAL_RCC_FDCAN_FORCE_RESET();
         __HAL_RCC_FDCAN_RELEASE_RESET();
-
-        led_turn_txd(LED_ON);
 
         can_bus_state = BUS_CLOSED;
 
@@ -257,8 +269,13 @@ void can_process(void)
         uint8_t *data = buf_get_can_sent_data(tx_event.MessageMarker);
         if (data != NULL)
         {
-            uint16_t len = gen_generate_tx_event(buf_reserve_cdc_dest(SLCAN_MTU), &tx_event, data);
-            buf_commit_cdc_dest(len);
+            // Reserve the CDC Tx buffer only when the report is enabled, since a failed
+            // reservation raises the overflow flag although nothing is discarded otherwise.
+            if ((gen_get_report_mode() >> SLCAN_REPORT_TX) & 1)
+            {
+                uint16_t len = gen_generate_tx_event(buf_reserve_cdc_dest(SLCAN_MTU), &tx_event, data);
+                buf_commit_cdc_dest(len);
+            }
             buf_release_can_until(tx_event.MessageMarker);
         }
         else
@@ -279,8 +296,12 @@ void can_process(void)
     // If a message has been accepted, parse the frame
     if (HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &rx_msg_header, rx_msg_data) == HAL_OK)
     {
-        uint16_t len = gen_generate_rx_frame(buf_reserve_cdc_dest(SLCAN_MTU), &rx_msg_header, rx_msg_data);
-        buf_commit_cdc_dest(len);
+        // Reserve the CDC Tx buffer only when the report is enabled (see the Tx event above)
+        if ((gen_get_report_mode() >> SLCAN_REPORT_RX) & 1)
+        {
+            uint16_t len = gen_generate_rx_frame(buf_reserve_cdc_dest(SLCAN_MTU), &rx_msg_header, rx_msg_data);
+            buf_commit_cdc_dest(len);
+        }
 
         bit_cnt_message += can_get_bit_number_in_rx_frame(&rx_msg_header);
 
@@ -288,7 +309,7 @@ void can_process(void)
     }
 
     // If a message has been received but not been accepted, pull it from the buffer
-    if (HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO1, &rx_msg_header, rx_msg_data) == HAL_OK)
+    if (can_get_rx_fifo1_header(&rx_msg_header) == HAL_OK)
     {
         bit_cnt_message += can_get_bit_number_in_rx_frame(&rx_msg_header);
 
@@ -346,10 +367,10 @@ void can_process(void)
         // PSR (node state, LEC/DLEC) and ECR (TEC/REC) are two separate reads a
         // few cycles apart. An error event landing in between can leave one
         // can_error_state snapshot inconsistent (e.g. err_pssv=0 with
-        // tx_err_cnt=128); it self-corrects on the next poll. last_err_code is
-        // a sticky latch (last error since open, never cleared by `F`) and
-        // bus load is a 100 ms moving average, so neither describes the same
-        // instant as the node state / counters. Accepted for a debug query.
+        // tx_err_cnt=128); it self-corrects on the next poll. The error codes
+        // are sticky latches (since open, never cleared by `F`), so they do not
+        // describe the same instant as the node state / counters. Accepted for
+        // a debug query.
 
         // Check for bus state and error counters
         FDCAN_ProtocolStatusTypeDef sts;
@@ -359,6 +380,7 @@ void can_process(void)
             HAL_FDCAN_GetErrorCounters(&hfdcan1, &cnt) == HAL_OK)
         {
             uint8_t rec = (uint8_t)(cnt.RxErrorPassive ? 128 : cnt.RxErrorCnt);
+            uint8_t was_err_free = (can_error_state.tx_err_cnt == 0 && can_error_state.rx_err_cnt == 0);    // On the previous poll
             can_error_state.bus_off = (uint8_t)sts.BusOff;
             can_error_state.err_pssv = (uint8_t)sts.ErrorPassive;
             can_error_state.tx_err_cnt = (uint8_t)cnt.TxErrorCnt;
@@ -366,10 +388,29 @@ void can_process(void)
 
             // Check for error code (See the link for the intended behavior)
             // https://github.com/Nakakiyo092/canable2-fw/issues/68
+            // Only actual error codes are latched, NONE and NO_CHANGE are ignored.
+            // The onset code is the one caught in the error-free state, i.e. when
+            // both counters were 0 on the previous poll. It is updated each time the
+            // node leaves the error-free state again, and is not reset on recovery.
+            // If no onset code is caught yet (e.g. the code of the first error was
+            // missed), the first code caught is taken. The recent code is the latest
+            // one. Both are approximate: LEC/DLEC hold only the last error, are set
+            // to NO_CHANGE on a read and to NONE on an error-free transfer, so only
+            // the last code between two polls can be caught, or none at all if an
+            // error-free transfer follows it. A short excursion of the counters
+            // between two polls is not seen either. If both LEC and DLEC are caught
+            // in one poll, LEC is taken.
+            uint32_t err_code = FDCAN_PROTOCOL_ERROR_NONE;
             if (sts.DataLastErrorCode != FDCAN_PROTOCOL_ERROR_NONE && sts.DataLastErrorCode != FDCAN_PROTOCOL_ERROR_NO_CHANGE)
-                can_error_state.last_err_code = sts.DataLastErrorCode;
+                err_code = sts.DataLastErrorCode;
             if (sts.LastErrorCode != FDCAN_PROTOCOL_ERROR_NONE && sts.LastErrorCode != FDCAN_PROTOCOL_ERROR_NO_CHANGE)
-                can_error_state.last_err_code = sts.LastErrorCode;
+                err_code = sts.LastErrorCode;
+            if (err_code != FDCAN_PROTOCOL_ERROR_NONE)
+            {
+                if (was_err_free || can_error_state.onset_err_code == FDCAN_PROTOCOL_ERROR_NONE)
+                    can_error_state.onset_err_code = err_code;
+                can_error_state.recent_err_code = err_code;
+            }
         }
 
         // BUS_ERROR on any FDCAN protocol error event (PEA/PED sticky flags).
@@ -430,11 +471,6 @@ void can_process(void)
     can_cycle_ave_time_ns = ((uint32_t)can_cycle_ave_time_ns * 15 + cycle_time_ns) >> 4;
     
     last_time_stamp_cnt = curr_time_stamp_cnt;
-
-    // TX LED on during bus closed
-    if (can_bus_state == BUS_CLOSED)
-        led_turn_txd(LED_ON);
-
 }
 
 // Set the nominal bitrate of the CAN peripheral
@@ -446,49 +482,57 @@ HAL_StatusTypeDef can_set_nominal_bitrate(enum CanBitrateNominal bitrate)
         return HAL_ERROR;
     }
 
-    // Set default bitrate 125kbps at 87.5% sampling point
+    // Build the timing in a local variable, and store it only for a valid bitrate,
+    // so that a rejected command leaves the current timing unchanged.
+    // Start from 125kbps at 87.5% sampling point
     // Equivalent to sxxyy command with BTR0=0x03, BTR1=0x1C
-    can_bit_cfg_nominal.prescaler = 8;
-    can_bit_cfg_nominal.sjw = 5;
-    can_bit_cfg_nominal.time_seg1 = 69;
-    can_bit_cfg_nominal.time_seg2 = 10;
+    struct CanBitrateCfg cfg;
+    cfg.prescaler = 4 * CAN_PRESCALER_STEP;
+    cfg.sjw = 5;
+    cfg.time_seg1 = 69;
+    cfg.time_seg2 = 10;
 
     switch (bitrate)
     {
     case CAN_BITRATE_10K:
-        can_bit_cfg_nominal.prescaler = 100;
+        cfg.prescaler = 50 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_20K:
-        can_bit_cfg_nominal.prescaler = 50;
+        cfg.prescaler = 25 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_50K:
-        can_bit_cfg_nominal.prescaler = 20;
+        cfg.prescaler = 10 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_100K:
-        can_bit_cfg_nominal.prescaler = 10;
+        cfg.prescaler = 5 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_125K:
         break;
     case CAN_BITRATE_250K:
-        can_bit_cfg_nominal.prescaler = 4;
+        cfg.prescaler = 2 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_500K:
-        can_bit_cfg_nominal.prescaler = 2;
+        cfg.prescaler = 1 * CAN_PRESCALER_STEP;
         break;
     case CAN_BITRATE_800K:
-        // 87.5% is not achievable at 800kbps with 80MHz clock;
-        // use 87% (prescaler=1, N=100, SP=87/100) as the closest value.
-        can_bit_cfg_nominal.prescaler = 1;
-        can_bit_cfg_nominal.sjw = 7;
-        can_bit_cfg_nominal.time_seg1 = 86;
-        can_bit_cfg_nominal.time_seg2 = 13;
+        // 87.5% is not achievable at 800kbps; use 88% (N=50, SP=44/50) as the closest value.
+        cfg.prescaler = 1 * CAN_PRESCALER_STEP;
+        cfg.sjw = 3;
+        cfg.time_seg1 = 43;
+        cfg.time_seg2 = 6;
         break;
     case CAN_BITRATE_1000K:
-        can_bit_cfg_nominal.prescaler = 1;
+        // N=40, SP=35/40
+        cfg.prescaler = 1 * CAN_PRESCALER_STEP;
+        cfg.sjw = 3;
+        cfg.time_seg1 = 34;
+        cfg.time_seg2 = 5;
         break;
     default:
         return HAL_ERROR;
     }
+
+    can_bit_cfg_nominal = cfg;
 
     return HAL_OK;
 }
@@ -502,37 +546,45 @@ HAL_StatusTypeDef can_set_data_bitrate(enum CanBitrateData bitrate)
         return HAL_ERROR;
     }
 
-    // Set default bitrate 2M
-    can_bit_cfg_data.prescaler = 1;
-    can_bit_cfg_data.sjw = 8;
-    can_bit_cfg_data.time_seg1 = 30;
-    can_bit_cfg_data.time_seg2 = 9;
+    // Build the timing in a local variable, and store it only for a valid bitrate,
+    // so that a rejected command leaves the current timing unchanged.
+    // Start from 2M at 75% sampling point (N=20, SP=15/20)
+    // SJW is the largest allowed value, min(tseg1, tseg2), as recommended by CiA.
+    struct CanBitrateCfg cfg;
+    cfg.prescaler = 1 * CAN_PRESCALER_STEP;
+    cfg.sjw = 5;
+    cfg.time_seg1 = 14;
+    cfg.time_seg2 = 5;
 
     switch (bitrate)
     {
     case CAN_DATA_BITRATE_500K:
-        can_bit_cfg_data.prescaler = 4;
+        cfg.prescaler = 4 * CAN_PRESCALER_STEP;
         break;
     case CAN_DATA_BITRATE_1M:
-        can_bit_cfg_data.prescaler = 2;
+        cfg.prescaler = 2 * CAN_PRESCALER_STEP;
         break;
     case CAN_DATA_BITRATE_2M:
         break;
     case CAN_DATA_BITRATE_4M:
-        can_bit_cfg_data.prescaler = 1;
-        can_bit_cfg_data.sjw = 4;
-        can_bit_cfg_data.time_seg1 = 14;
-        can_bit_cfg_data.time_seg2 = 5;
+        // 75% is not achievable at 4Mbps; use 80% (N=10, SP=8/10).
+        cfg.prescaler = 1 * CAN_PRESCALER_STEP;
+        cfg.sjw = 2;
+        cfg.time_seg1 = 7;
+        cfg.time_seg2 = 2;
         break;
     case CAN_DATA_BITRATE_5M:
-        can_bit_cfg_data.prescaler = 1;
-        can_bit_cfg_data.sjw = 3;
-        can_bit_cfg_data.time_seg1 = 11;
-        can_bit_cfg_data.time_seg2 = 4;
+        // N=8, SP=6/8
+        cfg.prescaler = 1 * CAN_PRESCALER_STEP;
+        cfg.sjw = 2;
+        cfg.time_seg1 = 5;
+        cfg.time_seg2 = 2;
         break;
     default:
         return HAL_ERROR;
     }
+
+    can_bit_cfg_data = cfg;
 
     return HAL_OK;
 }
@@ -585,6 +637,15 @@ struct CanBitrateCfg can_get_data_bitrate_cfg(void)
 struct CanBitrateCfg can_get_nominal_bitrate_cfg(void)
 {
     return can_bit_cfg_nominal;
+}
+
+// Get the actual time quanta clock in Hz (FDCAN kernel clock / ClockDivider).
+// It differs from CAN_ROOT_CLOCK_MHZ if the CubeMX clock setup and the macro are out of sync.
+uint32_t can_get_tq_clock_hz(void)
+{
+    // ClockDivider: 0 = divide by 1, n = divide by 2 * n
+    uint32_t divider = (hfdcan1.Init.ClockDivider == FDCAN_CLOCK_DIV1) ? 1 : 2 * hfdcan1.Init.ClockDivider;
+    return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_FDCAN) / divider;
 }
 
 // Set filter for standard CAN ID
@@ -751,6 +812,21 @@ HAL_StatusTypeDef can_set_filter2_ext(FunctionalState state, uint32_t code, uint
     return ret;
 }
 
+// Return the number of data bytes in a frame from its type, format and DLC (HAL format)
+// A remote frame has no data bytes, and a classical data frame with DLC 9..F has 8 data bytes.
+// The frame type is FDCAN_DATA_FRAME or FDCAN_REMOTE_FRAME, for both Rx and Tx frames.
+uint8_t can_get_data_bytes(uint32_t frame_type, uint32_t fd_format, uint32_t data_length)
+{
+    if (frame_type == FDCAN_REMOTE_FRAME)
+        return 0;
+
+    uint8_t bytes = can_dlc_to_bytes[CAN_HAL_DLC_TO_STD_DLC(data_length)];
+    if (fd_format == FDCAN_CLASSIC_CAN && CAN_CLASSIC_MAX_DATALEN < bytes)
+        bytes = CAN_CLASSIC_MAX_DATALEN;
+
+    return bytes;
+}
+
 // Set CAN peripheral to the specific mode
 // normal: FDCAN_MODE_NORMAL
 // silent: FDCAN_MODE_BUS_MONITORING
@@ -849,24 +925,75 @@ FDCAN_HandleTypeDef *can_get_handle(void)
     return &hfdcan1;
 }
 
-// Get the nominal one bit time in nanoseconds
-static void can_update_bit_time_ns(void)
+// Get the nominal one bit time in nanoseconds and the data bit time vs nominal bit time,
+// and the timestamp validity per frame type that depends on them.
+// The bit rates do not change while the channel is open, so this is done once on open.
+static void can_update_bit_time(void)
 {
-    // Number of time quanta (Tq) in one bit
-    can_bit_time_ns = ((uint32_t)1 + can_bit_cfg_nominal.time_seg1 + can_bit_cfg_nominal.time_seg2);
-    // ... times Tq [ns] = prescaler / CAN clock [GHz] = prescaler * 1000 / CAN clock [MHz]
-    can_bit_time_ns = can_bit_time_ns * can_bit_cfg_nominal.prescaler;
-    can_bit_time_ns = can_bit_time_ns * 1000;   // MAX: (1 + 255 + 128) * 255 * 1000
-    can_bit_time_ns = can_bit_time_ns / CAN_ROOT_CLOCK_MHZ;
+    // Number of time quanta (Tq) in one bit, times prescaler
+    uint32_t nominal_tq = ((uint32_t)1 + can_bit_cfg_nominal.time_seg1 + can_bit_cfg_nominal.time_seg2);
+    nominal_tq = nominal_tq * can_bit_cfg_nominal.prescaler;   // MAX: (1 + 255 + 128) * 255
+    uint32_t data_tq = ((uint32_t)1 + can_bit_cfg_data.time_seg1 + can_bit_cfg_data.time_seg2);
+    data_tq = data_tq * can_bit_cfg_data.prescaler;            // MAX: (1 + 32 + 16) * 32
+
+    // Tq [ns] = prescaler / CAN clock [GHz] = prescaler * 1000 / CAN clock [MHz]
+    can_bit_time_ns = nominal_tq * 1000 / CAN_ROOT_CLOCK_MHZ;
+
+    // The CAN clock is canceled in the ratio
+    if (nominal_tq == 0)
+        can_data_bit_ratio_q16 = 0; // Uninitialized bitrate (avoid zero-div)
+    else
+        can_data_bit_ratio_q16 = (data_tq << 16) / nominal_tq;    // MAX: 1568 << 16
+
+    // Uses the bit time and the ratio above
+    can_ts_valid_classic = can_is_longest_frame_within_ts_limit(FDCAN_CLASSIC_CAN, FDCAN_BRS_OFF);
+    can_ts_valid_fd = can_is_longest_frame_within_ts_limit(FDCAN_FD_CAN, FDCAN_BRS_OFF);
+    can_ts_valid_fd_brs = can_is_longest_frame_within_ts_limit(FDCAN_FD_CAN, FDCAN_BRS_ON);
 
     return;
 }
 
-// Return the duration of the rx frame in the nominal bit number
-static uint16_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader)
+// Return whether the longest frame of the type (extended ID, DLC F) takes GEN_TS_LATCH_LIMIT_US or less
+// in the nominal bit number without stuff bits, which is a lower bound of its duration.
+static FunctionalState can_is_longest_frame_within_ts_limit(uint32_t fd_format, uint32_t brs)
 {
-    uint16_t time_msg, time_data;
-    uint8_t data_bytes = can_dlc_to_bytes[CAN_HAL_DLC_TO_STD_DLC(pRxHeader->DataLength)];
+    FDCAN_RxHeaderTypeDef header = {0};
+    header.IdType = FDCAN_EXTENDED_ID;
+    header.RxFrameType = FDCAN_DATA_FRAME;
+    header.DataLength = FDCAN_DLC_BYTES_64;
+    header.FDFormat = fd_format;
+    header.BitRateSwitch = brs;
+
+    // 64-bit: a long bit time times a long frame does not fit in 32 bits
+    uint64_t duration_ns = (uint64_t)can_get_bit_number_in_rx_frame(&header) * can_bit_time_ns;
+    if (duration_ns <= (uint64_t)GEN_TS_LATCH_LIMIT_US * 1000)
+        return ENABLE;
+    else
+        return DISABLE;
+}
+
+// Return whether the timestamp of a frame of the type can be rebuilt reliably.
+// The timestamp is rebuilt from a 16-bit TIM3 value latched at SOF, which wraps at 65.536 ms, so a
+// SOF-to-report delay of one wrap or more cannot be told from a short one. A frame type whose longest
+// frame (without stuff bits) exceeds GEN_TS_LATCH_LIMIT_US is therefore reported with the sentinel for
+// every frame of the type. A frame of the other types takes at most about 25 % longer with stuff bits,
+// which is far below one wrap, so the latch check in gen_get_timestamp_us_from_tim3 still works for it.
+// See: https://github.com/Nakakiyo092/usb2canfdv1/issues/223
+FunctionalState can_is_timestamp_valid(uint32_t fd_format, uint32_t brs)
+{
+    if (fd_format == FDCAN_CLASSIC_CAN)
+        return can_ts_valid_classic;
+    else if (brs == FDCAN_BRS_ON)
+        return can_ts_valid_fd_brs;
+    else
+        return can_ts_valid_fd;
+}
+
+// Return the duration of the rx frame in the nominal bit number
+static uint32_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader)
+{
+    uint32_t time_msg, time_data;
+    uint8_t data_bytes = can_get_data_bytes(pRxHeader->RxFrameType, pRxHeader->FDFormat, pRxHeader->DataLength);
 
     if (pRxHeader->RxFrameType == FDCAN_REMOTE_FRAME && pRxHeader->IdType == FDCAN_STANDARD_ID)
     {
@@ -894,24 +1021,13 @@ static uint16_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader)
         else
             time_data = CAN_BIT_NBR_WOD_FXFF_DATA_L;    // Long CRC
 
-        time_data = time_data + (uint16_t)data_bytes * 8;
+        time_data = time_data + (uint32_t)data_bytes * 8;
 
         if (pRxHeader->BitRateSwitch == FDCAN_BRS_ON)
         {
-            if (can_bit_cfg_nominal.prescaler == 0) return 0;   // Uninitialized bitrate (avoid zero-div)
-
-            uint32_t rate_ppm;  // Nominal bit time vs data bit time
-            // Number of time quanta (Tq) in one bit for data phase
-            rate_ppm = ((uint32_t)1 + can_bit_cfg_data.time_seg1 + can_bit_cfg_data.time_seg2);
-            // ... times Tq [ns] = prescaler / CAN clock [GHz], but CAN clock will be canceled
-            rate_ppm = rate_ppm * can_bit_cfg_data.prescaler;
-            rate_ppm = rate_ppm * 1000000;      // MAX: (1 + 32 + 16) * 32 * 1000000
-            // Divide by number of time quanta (Tq) in one bit for nominal phase
-            rate_ppm = rate_ppm / ((uint32_t)1 + can_bit_cfg_nominal.time_seg1 + can_bit_cfg_nominal.time_seg2);
-            // ... times Tq [ns] = prescaler / CAN clock [GHz], but CAN clock is canceled
-            rate_ppm = rate_ppm / can_bit_cfg_nominal.prescaler;
-
-            time_msg = time_msg + ((uint32_t)time_data * rate_ppm) / 1000000;
+            // Convert to the nominal bit number. The product does not fit in 32 bits
+            // when the data bit time is much longer than the nominal bit time.
+            time_msg = time_msg + (uint32_t)(((uint64_t)time_data * can_data_bit_ratio_q16) >> 16);
         }
         else
         {
@@ -922,7 +1038,7 @@ static uint16_t can_get_bit_number_in_rx_frame(FDCAN_RxHeaderTypeDef *pRxHeader)
 }
 
 // Return the duration of the tx event in the nominal bit number
-static uint16_t can_get_bit_number_in_tx_event(FDCAN_TxEventFifoTypeDef *pTxEvent)
+static uint32_t can_get_bit_number_in_tx_event(FDCAN_TxEventFifoTypeDef *pTxEvent)
 {
     FDCAN_RxHeaderTypeDef frame_header;
     //frame_header.Identifier = pTxEvent->Identifier;
@@ -934,6 +1050,35 @@ static uint16_t can_get_bit_number_in_tx_event(FDCAN_TxEventFifoTypeDef *pTxEven
     frame_header.FDFormat = pTxEvent->FDFormat;
     //frame_header.RxTimestamp = pTxEvent->TxTimestamp;
     return can_get_bit_number_in_rx_frame(&frame_header);
+}
+
+// Read only the header of the oldest frame in Rx FIFO 1 and release the frame.
+// The frames in Rx FIFO 1 are only counted for the bus load, so the payload copy
+// of HAL_FDCAN_GetRxMessage() is skipped. Only the fields used for the bit number
+// are set. The first two words of the element have the same bit positions as the
+// HAL constants (RM0444). Rx FIFO 1 is in blocking mode (default), so the oldest
+// frame is at the get index.
+static HAL_StatusTypeDef can_get_rx_fifo1_header(FDCAN_RxHeaderTypeDef *pRxHeader)
+{
+    // The registers are not accessible while closed (see can_process)
+    if (can_bus_state != BUS_OPENED) return HAL_ERROR;
+
+    uint32_t rxf1s = hfdcan1.Instance->RXF1S;
+    if ((rxf1s & FDCAN_RXF1S_F1FL) == 0U) return HAL_ERROR;     // Empty
+
+    uint32_t get_index = (rxf1s & FDCAN_RXF1S_F1GI) >> FDCAN_RXF1S_F1GI_Pos;
+    const uint32_t *element = (const uint32_t *)(hfdcan1.msgRam.RxFIFO1SA + get_index * CAN_RX_FIFO_ELEMENT_SIZE);
+
+    pRxHeader->IdType = element[0] & FDCAN_EXTENDED_ID;
+    pRxHeader->RxFrameType = element[0] & FDCAN_REMOTE_FRAME;
+    pRxHeader->DataLength = (element[1] >> 16) & 0xFU;          // FDCAN_DLC_BYTES_x
+    pRxHeader->BitRateSwitch = element[1] & FDCAN_BRS_ON;
+    pRxHeader->FDFormat = element[1] & FDCAN_FD_CAN;
+
+    // Acknowledge that the oldest element is read, so that the get index is incremented
+    hfdcan1.Instance->RXF1A = get_index;
+
+    return HAL_OK;
 }
 
 #ifdef DEBUG
@@ -975,13 +1120,13 @@ HAL_StatusTypeDef can_set_tdc_manual(uint8_t tdco, uint8_t tdcf)
 // FDCAN registers in that state is undefined and can HardFault.
 // When closed we therefore return all-zero rather than reading.
 //
-// SIDE EFFECT on can_error_state.last_err_code (`f` command):
+// SIDE EFFECT on the error codes in can_error_state (`f` command):
 // HAL_FDCAN_GetProtocolStatus() reads the whole PSR word, and the M_CAN
 // spec marks PSR.LEC / PSR.DLEC as "Set on read": any read replaces them
 // with 7 (NO_CHANGE). The latch in can_process() deliberately ignores
 // NO_CHANGE, so a protocol error that occurred between the previous
 // can_process() poll and this call is consumed here and never reaches
-// last_err_code. IR.PEA/PED (F bit 7), TEC/REC and the EW/EP/BO flags
+// the error codes. IR.PEA/PED (F bit 7), TEC/REC and the EW/EP/BO flags
 // are not affected; only the error *code* of that one window is lost,
 // and only in DEBUG builds while a TDC query is being served. Accepted
 // for a debug-only query. If it ever matters, feed `status` through the

@@ -1,5 +1,11 @@
 @echo off
 
+:: Print device information
+echo.
+echo.
+echo Printing device information
+python test\tool_device_info.py
+
 :: Restore default setup
 echo.
 echo.
@@ -51,14 +57,6 @@ echo.
 echo.
 echo Running short test cases
 python test\test_short.py
-echo.
-echo.
-echo Make ready to check LED then press enter...
-pause
-echo.
-echo.
-echo Running led test cases...
-python test\test_led.py
 
 :: Restore default setup
 echo.

@@ -25,15 +25,16 @@
 #include "led.h"
 #include "nvm.h"
 #include "parser.h"
+#include "usbd_desc.h"
 #ifdef DEBUG
 #include "bootloader.h"
 #endif
 
-#define SLCAN_VERSION       "VW1K7"
-#define SLCAN_SW_VERSION    "2.4.0"
-#define SLCAN_RET_OK    ((uint8_t*)"\r")
-#define SLCAN_RET_ERR   ((uint8_t*)"\a")
-#define SLCAN_RET_LEN   1U
+#define SLCAN_VERSION       "VW1K8"
+#define SLCAN_SW_VERSION    "3.0.0"
+#define SLCAN_RET_OK        ((uint8_t*)"\r")
+#define SLCAN_RET_ERR       ((uint8_t*)"\a")
+#define SLCAN_RET_LEN       1U
 
 // Private variables
 #ifndef DEBUG
@@ -59,6 +60,8 @@ static void psr_parse_str_filter_mask(uint8_t *buf, uint8_t len);
 static void psr_parse_str_version(uint8_t *buf, uint8_t len);
 static void psr_parse_str_can_info(uint8_t *buf, uint8_t len);
 static void psr_parse_str_number(uint8_t *buf, uint8_t len);
+static void psr_parse_str_unique_id(uint8_t *buf, uint8_t len);
+static const char *psr_err_code_to_str(uint32_t err_code);
 static void psr_parse_str_status(uint8_t *buf, uint8_t len);
 static void psr_parse_str_auto_startup(uint8_t *buf, uint8_t len);
 #ifdef DEBUG
@@ -118,9 +121,13 @@ void psr_parse_str(uint8_t *buf, uint8_t len)
     case 'i':
         psr_parse_str_can_info(buf, len);
         return;
-    // Get serial number
+    // Get or set serial number
     case 'N':
         psr_parse_str_number(buf, len);
+        return;
+    // Get unique ID of the hardware
+    case 'n':
+        psr_parse_str_unique_id(buf, len);
         return;
     // Read status flags
     case 'F':
@@ -293,18 +300,7 @@ void psr_parse_str(uint8_t *buf, uint8_t len)
     frame_header->DataLength = CAN_STD_DLC_TO_HAL_DLC(dlc_code_raw);
 
     // Calculate number of bytes we expect in the message
-    uint8_t bytes_in_msg = can_dlc_to_bytes[CAN_HAL_DLC_TO_STD_DLC(frame_header->DataLength)];
-
-    if (frame_header->TxFrameType == FDCAN_REMOTE_FRAME)
-    {
-        // Apply maximum data bytes for a remote frame
-        bytes_in_msg = 0x0;
-    }
-    else if (frame_header->FDFormat == FDCAN_CLASSIC_CAN)
-    {
-        // Apply maximum data bytes for a classical data frame
-        if (0x8 < bytes_in_msg) bytes_in_msg = 0x8;
-    }
+    uint8_t bytes_in_msg = can_get_data_bytes(frame_header->TxFrameType, frame_header->FDFormat, frame_header->DataLength);
 
     // Check command length
     // parse_loc is always updated after a byte is parsed
@@ -462,8 +458,10 @@ void psr_parse_str_set_bitrate(uint8_t *buf, uint8_t len)
         uint8_t xx = ((uint8_t)buf[1] << 4) + buf[2];
         uint8_t yy = ((uint8_t)buf[3] << 4) + buf[4];
 
+        // One SJA1000 time quantum (125 ns at BRP = 0) maps to 5 FDCAN time quanta,
+        // so the prescaler is CAN_ROOT_CLOCK_MHZ / 40 per BRP step (2 at 80 MHz).
         struct CanBitrateCfg bitrate_cfg;
-        bitrate_cfg.prescaler = (uint16_t)(2 * ((xx & 0x3F) + 1));
+        bitrate_cfg.prescaler = (uint16_t)((CAN_ROOT_CLOCK_MHZ / 40U) * ((xx & 0x3F) + 1));
         bitrate_cfg.time_seg1 = (uint8_t)(5 * (yy & 0x0F) + 9);
         bitrate_cfg.time_seg2 = (uint8_t)(5 * ((yy >> 4) & 0x07) + 5);
         bitrate_cfg.sjw       = (uint8_t)(5 * ((xx >> 6) & 0x03) + 5);
@@ -594,10 +592,10 @@ void psr_query_timestamp(void)
 // call.
 void psr_query_detailed_time(void)
 {
-    // "z: time_ms=0x0000, time_us=0x00000000, cycle_time_us_ave_max=[0x000, 0x000]\r";
+    // "z: time_ms=0x0000, time_us=0x00000000, cycle_time_us_ave_max=[0x000, 0x000], theoretical_bus_load_percent=00\r";
 
     // Reserve worst-case footprint up front. SLCAN_MTU is well above
-    // the ~76 byte actual response, so this is a safe upper bound.
+    // the ~109 byte actual response, so this is a safe upper bound.
     // On failure NOTHING has been queued yet — the host therefore
     // never sees a truncated fragment of the response. F bit 0 is
     // raised inside buf_reserve_cdc_dest itself when the reservation
@@ -628,6 +626,9 @@ void psr_query_detailed_time(void)
     uint16_t cycle_max = (uint16_t)(can_get_cycle_max_time_ns() >= 4095000 ? 4095 : can_get_cycle_max_time_ns() / 1000);
     can_clear_cycle_time();
 
+    // Theoretical bus load in percent (00-99)
+    uint8_t bus_load = (uint8_t)(can_get_bus_load_ppm() >= 990000 ? 99 : can_get_bus_load_ppm() / 10000);
+
     // Layout (matches the template comment above):
     //   "z: time_ms=0x"               13 B
     //   ms hex                         4 B
@@ -637,9 +638,12 @@ void psr_query_detailed_time(void)
     //   cycle_ave hex                  3 B
     //   ", 0x"                         4 B
     //   cycle_max hex                  3 B
-    //   "]\r"                          2 B
+    //   "], theoretical_bus_load_percent="
+    //                                 32 B
+    //   bus_load decimal               2 B
+    //   "\r"                           1 B
     //   -------------------------------------
-    //   total                         76 B
+    //   total                        109 B
     memcpy(p, "z: time_ms=0x", 13);
     p += 13;
     p[0] = gen_nibble_to_ascii[(timestamp_ms >> 12) & 0xF];
@@ -674,9 +678,15 @@ void psr_query_detailed_time(void)
     p[2] = gen_nibble_to_ascii[cycle_max & 0xF];
     p += 3;
 
-    memcpy(p, "]\r", 2);
+    memcpy(p, "], theoretical_bus_load_percent=", 32);
+    p += 32;
+    p[0] = (uint8_t)('0' + bus_load / 10);
+    p[1] = (uint8_t)('0' + bus_load % 10);
+    p += 2;
 
-    buf_commit_cdc_dest(76);
+    memcpy(p, "\r", 1);
+
+    buf_commit_cdc_dest(109);
     return;
 }
 
@@ -872,17 +882,40 @@ void psr_parse_str_can_info(uint8_t *buf, uint8_t len)
     }
     else if (buf[0] == 'i')
     {
-        // "i: protocol=\"ISO-CANFD\", clock_mhz=XXX, controller=\"STM32G0B1CB\"\r" (fixed length: 65)
-        char out[65 + 1];   // + NUL written by snprintf
-        snprintf(out, sizeof(out), "i: protocol=\"ISO-CANFD\", clock_mhz=%3u, controller=\"STM32G0B1CB\"\r",
-                 CAN_ROOT_CLOCK_MHZ);
-        buf_enqueue_cdc((uint8_t *)out, 65);
+        uint32_t tq_clock_hz = can_get_tq_clock_hz();
+        uint32_t pclk_hz = HAL_RCC_GetPCLK1Freq();
+        uint8_t clock_mismatch = (tq_clock_hz != CAN_ROOT_CLOCK_MHZ * 1000000U);
+        uint8_t pclk_too_low = (pclk_hz < tq_clock_hz);     // RM0444 36.3.3: tq clock <= PCLK
+        if (!clock_mismatch && !pclk_too_low)
+        {
+            // "i: protocol=\"ISO-CANFD\", clock_mhz=XXX, controller=\"STM32G0B1CB\"\r" (fixed length: 65)
+            char out[65 + 1];   // + NUL written by snprintf
+            snprintf(out, sizeof(out), "i: protocol=\"ISO-CANFD\", clock_mhz=%3u, controller=\"STM32G0B1CB\"\r",
+                     CAN_ROOT_CLOCK_MHZ);
+            buf_enqueue_cdc((uint8_t *)out, 65);
+        }
+        else
+        {
+            // Report a clock setup problem in extra fields. This reply is not fixed length.
+            // clock_mismatch_hz: the actual time quanta clock, if it differs from CAN_ROOT_CLOCK_MHZ
+            //                    (CubeMX clock setup and the macro out of sync).
+            // pclk_below_tq_clock_hz: PCLK, if it is lower than the time quanta clock.
+            char out[64 + 30 + 35 + 1 + 1];     // + both fields with up to 10 digits, + CR, + NUL
+            int n = snprintf(out, sizeof(out), "i: protocol=\"ISO-CANFD\", clock_mhz=%3u, controller=\"STM32G0B1CB\"",
+                             CAN_ROOT_CLOCK_MHZ);
+            if (clock_mismatch)
+                n += snprintf(out + n, sizeof(out) - n, ", clock_mismatch_hz=%lu", (unsigned long)tq_clock_hz);
+            if (pclk_too_low)
+                n += snprintf(out + n, sizeof(out) - n, ", pclk_below_tq_clock_hz=%lu", (unsigned long)pclk_hz);
+            n += snprintf(out + n, sizeof(out) - n, "\r");
+            buf_enqueue_cdc((uint8_t *)out, (uint16_t)n);
+        }
     }
 
     return;
 }
 
-// Get serial number
+// Get or set serial number
 void psr_parse_str_number(uint8_t *buf, uint8_t len)
 {
     if (len == 1)
@@ -919,6 +952,66 @@ void psr_parse_str_number(uint8_t *buf, uint8_t len)
     }
 }
 
+// Get unique ID of the hardware
+void psr_parse_str_unique_id(uint8_t *buf, uint8_t len)
+{
+    UNUSED(buf);
+
+    // Check command length (read only)
+    if (len != 1)
+    {
+        buf_enqueue_cdc(SLCAN_RET_ERR, SLCAN_RET_LEN);
+        return;
+    }
+
+    // "n: uid=0xXXXXXXXXXXXXXXXXXXXXXXXX, usb_serial=\"XXXXXXXXXXXX\", dev_id=0xXXX\r"
+
+    // The USB serial number exactly as presented to the host. The descriptor holds
+    // a UTF-16LE string after a 2-byte header. Getting it rebuilds the same string,
+    // so this does not disturb the USB stack.
+    char usb_serial[(USB_SIZ_STRING_SERIAL - 2) / 2 + 1];
+    uint16_t desc_len = 0;
+    uint8_t *desc = CDC_Desc.GetSerialStrDescriptor(USBD_SPEED_FULL, &desc_len);
+    uint32_t idx = 0;
+    for (uint32_t i = 2; i + 1 < desc_len && idx < sizeof(usb_serial) - 1; i += 2)
+        usb_serial[idx++] = (char)desc[i];
+    usb_serial[idx] = '\0';
+
+    uint8_t* idstr = buf_reserve_cdc_dest(SLCAN_MTU);
+    if (idstr == NULL) return;
+
+    // The 96-bit unique ID is written as a number, the most significant word first.
+    uint16_t written = (uint16_t)snprintf((char*)idstr, SLCAN_MTU - 1, "n: uid=0x%08lX%08lX%08lX, usb_serial=\"%s\", dev_id=0x%03lX\r",
+                                          (unsigned long)HAL_GetUIDw2(), (unsigned long)HAL_GetUIDw1(), (unsigned long)HAL_GetUIDw0(),
+                                          usb_serial, (unsigned long)HAL_GetDEVID());
+
+    buf_commit_cdc_dest(written);
+}
+
+// Convert a protocol error code to a 4-character string
+const char *psr_err_code_to_str(uint32_t err_code)
+{
+    switch (err_code)
+    {
+    case FDCAN_PROTOCOL_ERROR_NONE:
+        return "NONE";
+    case FDCAN_PROTOCOL_ERROR_STUFF:
+        return "STUF";
+    case FDCAN_PROTOCOL_ERROR_FORM:
+        return "FORM";
+    case FDCAN_PROTOCOL_ERROR_ACK:
+        return "_ACK";
+    case FDCAN_PROTOCOL_ERROR_BIT1:
+        return "BIT1";
+    case FDCAN_PROTOCOL_ERROR_BIT0:
+        return "BIT0";
+    case FDCAN_PROTOCOL_ERROR_CRC:
+        return "_CRC";
+    default:
+        return "SAME";
+    }
+}
+
 // Read status flags
 void psr_parse_str_status(uint8_t *buf, uint8_t len)
 {
@@ -947,25 +1040,19 @@ void psr_parse_str_status(uint8_t *buf, uint8_t len)
         }
         else if (buf[0] == 'f')
         {
-            // "f: node_sts=XXXXXXX, last_err_code=XXXX, err_cnt_tx_rx=[0x00, 0x00], th_bus_load_percent=00\r"
+            // "f: node_sts=XXXXXXX, err_cnt_tx_rx=[0x00, 0x00], onset_err_code=XXXX, recent_err_code=XXXX\r"
 
             uint8_t* stsstr = buf_reserve_cdc_dest(SLCAN_MTU);
             if (stsstr == NULL) return;
 
             struct CanErrorState err = can_get_error_state();
 
-            uint16_t written = (uint16_t)snprintf((char*)stsstr, SLCAN_MTU - 1, "f: node_sts=%s, last_err_code=%s, err_cnt_tx_rx=[0x%02X, 0x%02X], th_bus_load_percent=%02d\r",
+            uint16_t written = (uint16_t)snprintf((char*)stsstr, SLCAN_MTU - 1, "f: node_sts=%s, err_cnt_tx_rx=[0x%02X, 0x%02X], onset_err_code=%s, recent_err_code=%s\r",
                                         (err.bus_off ? "BUS_OFF" : (err.err_pssv ? "ER_PSSV" : "ER_ACTV")),
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_NONE ? "NONE" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_STUFF ? "STUF" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_FORM ? "FORM" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_ACK ? "_ACK" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_BIT1 ? "BIT1" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_BIT0 ? "BIT0" :
-                                        (err.last_err_code == FDCAN_PROTOCOL_ERROR_CRC ? "_CRC" : "SAME"))))))),
                                         (uint8_t)(err.tx_err_cnt),
                                         (uint8_t)(err.rx_err_cnt),
-                                        (uint8_t)(can_get_bus_load_ppm() >= 990000 ? 99 : can_get_bus_load_ppm() / 10000));
+                                        psr_err_code_to_str(err.onset_err_code),
+                                        psr_err_code_to_str(err.recent_err_code));
 
             buf_commit_cdc_dest(written);
         }
@@ -1184,14 +1271,14 @@ void psr_parse_str_debug(uint8_t *buf, uint8_t len)
 //     after HAL_Delay returns.
 //   - Incoming bytes on USB CDC keep filling the APP-level CDC Rx buffer
 //     via ISR. If the host sends more than that buffer holds during the
-//     stall, the overflow path in buffer.c is exercised.
+//     stall, the device holds off the host with USB NAK until the stall ends.
 //   - The ACK is enqueued before HAL_Delay so that any Rx reports produced
 //     after the stall are guaranteed to be ordered behind it.
 //
 // Used by tests that need to reproduce timing-sensitive scenarios:
 //   - the us timestamp sentinel that fires when the SOF-to-report delay
 //     exceeds the Note 3 design window (~20 ms);
-//   - CDC Rx buffer overflow under host-driven flooding.
+//   - CDC Rx buffer full under host-driven flooding.
 void psr_parse_str_stall(uint8_t *buf, uint8_t len)
 {
     // 1 prefix char + 4 hex digits
