@@ -57,4 +57,4 @@ ubuntu*.log
 test/__pycache__
 
 # reference documents
-/ref/*
+/ref/
