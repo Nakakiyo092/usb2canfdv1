@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 
+import argparse
 import re
-import unittest
+import sys
+
+import serial
 
 from device_under_test import DeviceUnderTest
 
@@ -15,72 +18,101 @@ DEVICE_SERIALS = {
     "0x203532463032501800590038": b"3C02",
 }
 
-class ToolDefaultTestCase(unittest.TestCase):
+# Commands that restore the default setup, in the order they have to be sent.
+# The startup mode is stored while the channel is open, so O comes before Q0
+# and C closes the channel again afterwards.
+DEFAULT_SETUP_COMMANDS = (
+    (b"S4\r", "nominal bit rate"),
+    (b"Y2\r", "data bit rate"),
+    (b"Z0\r", "timestamp"),
+    (b"W0\r", "filter mode"),
+    (b"M00000000\r", "filter code"),
+    (b"mFFFFFFFF\r", "filter mask (pass all)"),
+    (b"O\r", "open channel"),
+    (b"Q0\r", "startup mode"),
+    (b"C\r", "close channel"),
+)
 
-    dut: DeviceUnderTest
 
-    def setUp(self):
-        self.dut = DeviceUnderTest()
-        self.dut.open()
-        self.dut.setup()
+def get_argparser():
+    """Get argument parser for this script."""
+    parser = argparse.ArgumentParser(
+        description="Get the device back to the default setup."
+    )
+    parser.add_argument(
+        "devicename",
+        type=str,
+        nargs="?",
+        default=None,
+        help="device name like COM9 or /dev/ttyACM0 (default: COM9 or /dev/ttyACM0)"
+    )
+    return parser
 
 
-    def tearDown(self):
-        self.dut.close()
+def send_expect_ok(dut, cmd, what):
+    """Send one command and report whether the device acknowledged it."""
+    dut.send(cmd)
+    reply = dut.receive()
+    if reply != b"\r":
+        print(f"ERROR: {what} ({cmd!r}) returned {reply!r}", file=sys.stderr)
+        return False
+    return True
 
 
-    def test_default(self):
-        #self.dut.print_on = True
+def restore_serial_number(dut):
+    """Write the serial number of a known device back.
 
-        # Serial number: restore the one of a known device,
-        # otherwise write NA123 if not already stored
-        self.dut.send(b"n\r")
-        match = re.search(rb"uid=(0x[0-9A-F]+)", self.dut.receive())
-        uid = match.group(1).decode() if match else None
-        self.dut.send(b"N\r")
-        serial = self.dut.receive()
-        if uid in DEVICE_SERIALS:
-            if serial != b"N" + DEVICE_SERIALS[uid] + b"\r":
-                self.dut.send(b"N" + DEVICE_SERIALS[uid] + b"\r")
-                self.assertEqual(self.dut.receive(), b"\r")
-        else:
-            print(f"NOTE: Unique ID {uid} is not listed in DEVICE_SERIALS")
-            if serial == b"\a":
-                self.dut.send(b"NA123\r")
-                self.assertEqual(self.dut.receive(), b"\r")
+    Tests overwrite it, so it is restored from DEVICE_SERIALS. A device that
+    is not listed gets NA123, but only when no serial number is stored at all.
+    """
+    dut.send(b"n\r")
+    match = re.search(rb"uid=(0x[0-9A-F]+)", dut.receive())
+    uid = match.group(1).decode() if match else None
 
-        # Bit rate
-        self.dut.send(b"S4\r")
-        self.assertEqual(self.dut.receive(), b"\r")
-        self.dut.send(b"Y2\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+    dut.send(b"N\r")
+    serial_number = dut.receive()
 
-        # Timestamp
-        self.dut.send(b"Z0\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+    if uid in DEVICE_SERIALS:
+        known = b"N" + DEVICE_SERIALS[uid] + b"\r"
+        if serial_number == known:
+            return True
+        return send_expect_ok(dut, known, "serial number")
 
-        # Filter
-        self.dut.send(b"W0\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+    print(f"NOTE: Unique ID {uid} is not listed in DEVICE_SERIALS")
+    if serial_number == b"\a":
+        return send_expect_ok(dut, b"NA123\r", "serial number")
+    return True
 
-        self.dut.send(b"M00000000\r")
-        self.assertEqual(self.dut.receive(), b"\r")
 
-        self.dut.send(b"mFFFFFFFF\r")       # mFFFFFFFF -> Pass all
-        self.assertEqual(self.dut.receive(), b"\r")
+def main():
+    """Main function."""
+    argparser = get_argparser()
+    args = argparser.parse_args()
 
-        # Open port
-        self.dut.send(b"O\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+    dut = DeviceUnderTest()
+    try:
+        dut.open(port=args.devicename)
+    except serial.SerialException as err:
+        print(f"ERROR: Could not open device {args.devicename or '(OS default)'}",
+              file=sys.stderr)
+        print(err, file=sys.stderr)
+        return 1
 
-        # Startup mode
-        self.dut.send(b"Q0\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+    try:
+        dut.setup()
 
-        # Close port
-        self.dut.send(b"C\r")
-        self.assertEqual(self.dut.receive(), b"\r")
+        if not restore_serial_number(dut):
+            return 1
+
+        for cmd, what in DEFAULT_SETUP_COMMANDS:
+            if not send_expect_ok(dut, cmd, what):
+                return 1
+    finally:
+        dut.close()
+
+    print("Restored the default setup.")
+    return 0
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(main())
