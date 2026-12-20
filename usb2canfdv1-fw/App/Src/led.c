@@ -33,7 +33,7 @@
 
 // Durations in ms
 #define LED_BLINK_DURATION_MS       25U     // Activity blink: on time, and the minimum off time before the next one
-#define LED_EVENT_HOLD_MS           1000U   // CAN error and data loss indication after the event
+#define LED_EVENT_HOLD_MS           500U    // CAN error and data loss indication after the event
 #define LED_BUS_OFF_HALF_PERIOD_MS  250U    // Bus off blink
 
 // Opening animation: 5 blinks, each half-period 100 ms (matches the old blocking sequence)
