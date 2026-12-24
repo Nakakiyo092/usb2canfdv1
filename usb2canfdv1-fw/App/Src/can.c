@@ -467,8 +467,11 @@ void can_process(void)
     if (can_cycle_max_time_ns < cycle_time_ns)
         can_cycle_max_time_ns = cycle_time_ns;
 
-    //  Apply exponential moving average (alpha = 1/16)
-    can_cycle_ave_time_ns = ((uint32_t)can_cycle_ave_time_ns * 15 + cycle_time_ns) >> 4;
+    // Apply exponential moving average (alpha = 1/512)
+    // The time constant is about 5 ms at 10 us per loop, to cover several USB frames (1 ms).
+    // The truncation makes the average up to 511 ns lower. A larger constant makes it worse.
+    // The product fits in 32 bits as long as the average is below 8.3 ms.
+    can_cycle_ave_time_ns = ((uint32_t)can_cycle_ave_time_ns * 511 + cycle_time_ns) >> 9;
     
     last_time_stamp_cnt = curr_time_stamp_cnt;
 }
